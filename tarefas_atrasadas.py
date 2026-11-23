@@ -1,13 +1,13 @@
 """
-Painel de tarefas em atraso por setor — ClickUp -> Slack.
+Painel de tarefas em atraso por setor — ClickUp -> Google Chat (ou Slack).
 
 Busca no ClickUp as tarefas com prazo vencido e ainda abertas, descobre o setor
 de cada responsável pelo e-mail (tabela `emails_brabo` do Supabase, que o
 time preencheu pelo formulário aprovasim-emails-site) e posta a contagem por
-setor no Slack. Tarefa sem responsável é ignorada.
+setor no canal. Tarefa sem responsável é ignorada.
 
 Uso:
-    python tarefas_atrasadas.py            # busca e posta no Slack
+    python tarefas_atrasadas.py            # busca e posta no canal configurado
     python tarefas_atrasadas.py --dry-run  # só imprime a mensagem e o diagnóstico
     python tarefas_atrasadas.py --teste    # posta com aviso de mensagem de teste
 
@@ -16,9 +16,11 @@ Variáveis de ambiente:
     CLICKUP_TEAM_ID       id do workspace (padrão 9013878636)
     SUPABASE_URL          projeto onde está a tabela emails_brabo
     SUPABASE_SERVICE_KEY  secret key (a publishable não lê a tabela por causa do RLS)
-    SLACK_WEBHOOK_URL     incoming webhook (https://hooks.slack.com/...) — se existir, é usado
-    SLACK_BOT_TOKEN       senão: bot token (xoxb-...), bot convidado no canal
+    GCHAT_WEBHOOK_URL     webhook do espaço no Google Chat (destino atual)
+    SLACK_WEBHOOK_URL     convivência: incoming webhook (https://hooks.slack.com/...)
+    SLACK_BOT_TOKEN       convivência: bot token (xoxb-...), bot convidado no canal
     SLACK_CHANNEL           + canal, ex.: #operacional
+    NOTIFICADOR_DESTINOS  opcional, "chat" / "slack" / "chat,slack" (ver notificador_chat.py)
 """
 from __future__ import annotations
 
@@ -31,6 +33,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
+
+import notificador_chat
 
 # Mesma ordem e nomes de área do formulário (aprovasim-emails-site) e da
 # mensagem que o time já mandava na mão.
@@ -183,24 +187,13 @@ def montar_mensagem(contagem: dict[str, int], teste: bool) -> str:
     return "\n".join(linhas)
 
 
-def enviar_slack(mensagem: str) -> None:
-    # Incoming webhook já vem preso a um canal e não precisa de bot convidado.
-    webhook = os.environ.get("SLACK_WEBHOOK_URL")
-    if webhook:
-        r = requests.post(webhook, json={"text": mensagem}, timeout=30)
-        if r.status_code != 200 or r.text != "ok":
-            sys.exit(f"Slack recusou o envio: {r.status_code} {r.text}")
-        return
-    r = requests.post(
-        "https://slack.com/api/chat.postMessage",
-        headers={"Authorization": f"Bearer {_env('SLACK_BOT_TOKEN')}"},
-        json={"channel": _env("SLACK_CHANNEL"), "text": mensagem},
-        timeout=30,
-    )
-    r.raise_for_status()
-    data = r.json()
-    if not data.get("ok"):
-        sys.exit(f"Slack recusou o envio: {data.get('error')}")
+def enviar_mensagem(mensagem: str) -> list[str]:
+    # O destino (Google Chat, Slack ou os dois, na convivência) é decidido pelas
+    # variáveis de ambiente — ver notificador_chat.destinos_configurados().
+    try:
+        return notificador_chat.enviar(mensagem)
+    except notificador_chat.ErroDeEnvio as e:
+        sys.exit(str(e))
 
 
 def main() -> None:
@@ -223,8 +216,8 @@ def main() -> None:
     print("\n" + mensagem)
 
     if not args.dry_run:
-        enviar_slack(mensagem)
-        print("\nEnviado ao Slack.")
+        destinos = enviar_mensagem(mensagem)
+        print(f"\nEnviado em: {', '.join(destinos)}.")
 
 
 if __name__ == "__main__":
