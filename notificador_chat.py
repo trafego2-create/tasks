@@ -24,6 +24,7 @@ Acima disso a API manda dividir em várias mensagens — é o que este módulo f
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import requests
@@ -85,6 +86,36 @@ def de_mrkdwn_slack(texto: str) -> str:
     return saida.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
 
+def para_markdown_app(texto: str) -> str:
+    """Converte o markup do webhook do Chat para o MARKDOWN do app de Chat.
+
+    São linguagens diferentes, e isso não está escrito em lugar nenhum óbvio:
+    o webhook usa o markup antigo do Chat (*negrito*) e os apps de Chat novos
+    usam Markdown padrão (**negrito**). Testado na prática em 11/12/2026.
+
+    O que muda:
+      - negrito vira dois asteriscos;
+      - bolinha "• " vira item de lista markdown "- ". Sem isso o Chat trata a
+        quebra de linha simples como continuação do parágrafo e a lista inteira
+        sai grudada numa linha só;
+      - entra uma linha em branco antes da lista, senão ela gruda na linha
+        anterior pelo mesmo motivo.
+    """
+    # Negrito: *x* -> **x**, sem mexer no que já tem dois asteriscos.
+    texto = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"**\1**", texto or "")
+
+    saida: list[str] = []
+    for linha in texto.splitlines():
+        eh_item = linha.startswith("• ")
+        if eh_item:
+            linha = "- " + linha[2:]
+            # Lista precisa de linha em branco antes, mas só na primeira da série.
+            if saida and saida[-1].strip() and not saida[-1].startswith("- "):
+                saida.append("")
+        saida.append(linha)
+    return "\n".join(saida)
+
+
 def dividir(texto: str, limite_bytes: int = LIMITE_BYTES, limite_caracteres: int = 0) -> list[str]:
     """Quebra o texto em mensagens que o Chat aceita, sempre em fim de linha."""
     if limite_caracteres <= 0:
@@ -136,8 +167,10 @@ def _post_com_retry(url: str, **kwargs) -> requests.Response:
     raise ErroDeEnvio(f"falha de rede ao postar: {ultimo_erro}")
 
 
-def _enviar_chat(texto: str, thread_key: str = "") -> None:
-    url = os.environ["GCHAT_WEBHOOK_URL"]
+def _enviar_chat(texto: str, thread_key: str = "", webhook: str = "") -> None:
+    # `webhook` manda para um espaco especifico em vez do espaco geral do
+    # GCHAT_WEBHOOK_URL. Serve para quem tem um destino por setor.
+    url = webhook or os.environ["GCHAT_WEBHOOK_URL"]
     if thread_key:
         juncao = "&" if "?" in url else "?"
         url = (f"{url}{juncao}threadKey={requests.utils.quote(thread_key)}"
@@ -167,7 +200,7 @@ def _enviar_slack(texto: str) -> None:
 
 
 def enviar(texto: str, *, thread_key: str = "", converter_mrkdwn: bool = True,
-           destinos: list[str] | None = None) -> list[str]:
+           destinos: list[str] | None = None, webhook: str = "") -> list[str]:
     """Manda a mensagem para todos os destinos configurados.
 
     Devolve a lista de destinos que aceitaram. Levanta ErroDeEnvio se nenhum
@@ -177,6 +210,11 @@ def enviar(texto: str, *, thread_key: str = "", converter_mrkdwn: bool = True,
     `destinos=["chat"]` força um destino só, para quem monta a mensagem de um
     jeito diferente em cada um e chama este envio uma vez por destino.
     """
+    if webhook:
+        # Envio dirigido: nao passa pela descoberta de destinos, que olha so o
+        # GCHAT_WEBHOOK_URL geral, e nunca duplica no Slack.
+        _enviar_chat(de_mrkdwn_slack(texto) if converter_mrkdwn else texto, thread_key, webhook)
+        return ["chat"]
     destinos = destinos_configurados(apenas=destinos)
     if not destinos:
         raise ErroDeEnvio(
